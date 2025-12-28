@@ -1,0 +1,166 @@
+requests==2.32.3
+python-dotenv==1.0.1
+supabase==2.10.0
+scipy==1.11.4
+import os, uuid, requests, math
+from datetime import datetime, timezone
+from supabase import create_client
+from scipy.stats import norm
+
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+ODDS_API_KEY = os.environ["ODDS_API_KEY"]
+
+sb = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
+SPORT_KEY = "basketball_nba"
+REGION = "us"
+MARKETS = "totals"
+BOOK_PREF = "draftkings"
+
+DEFAULT_STDEV_TOTAL = 14.0  # MVP; later compute from historical totals
+
+def fetch_events():
+    url = f"https://api.the-odds-api.com/v4/sports/{SPORT_KEY}/events"
+    r = requests.get(url, params={"apiKey": ODDS_API_KEY}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def fetch_odds(event_id):
+    url = f"https://api.the-odds-api.com/v4/sports/{SPORT_KEY}/events/{event_id}/odds"
+    params = {
+        "apiKey": ODDS_API_KEY,
+        "regions": REGION,
+        "markets": MARKETS,
+        "oddsFormat": "american",
+        "dateFormat": "iso"
+    }
+    r = requests.get(url, params=params, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def pick_total_line(odds_json):
+    books = odds_json.get("bookmakers", [])
+    # prefer selected book
+    book = next((b for b in books if b.get("key") == BOOK_PREF), books[0] if books else None)
+    if not book:
+        return None
+    for m in book.get("markets", []):
+        if m.get("key") == "totals":
+            outs = m.get("outcomes", [])
+            for o in outs:
+                if "point" in o:
+                    return float(o["point"]), book.get("key"), book.get("last_update")
+    return None
+
+def implied_prob_from_american(odds):
+    # convert American odds to implied probability
+    odds = float(odds)
+    if odds < 0:
+        return (-odds) / ((-odds) + 100.0)
+    return 100.0 / (odds + 100.0)
+
+def compute_probabilities(projection, line, stdev=DEFAULT_STDEV_TOTAL):
+    z = (line - projection) / stdev
+    p_under = norm.cdf(z)
+    p_over = 1 - p_under
+    return float(p_over), float(p_under)
+
+def confidence(edge_abs):
+    if edge_abs >= 5: return "High"
+    if edge_abs >= 2: return "Medium"
+    return "Low"
+
+def reasons_text(edge, p_over, note):
+    lean = "Over" if edge > 0 else "Under"
+    return "\n".join([
+        f"Model leans: {lean}",
+        f"- Edge (projection - line): {edge:+.1f}",
+        f"- Estimated P(Over): {p_over*100:.0f}%",
+        f"- {note}"
+    ])
+
+def upsert_game(ev):
+    sb.table("games").upsert({
+        "id": ev["id"],
+        "commence_time": ev.get("commence_time"),
+        "home_team": ev.get("home_team"),
+        "away_team": ev.get("away_team"),
+    }).execute()
+
+def upsert_line(game_id, line, book, updated_at):
+    sb.table("lines").upsert({
+        "id": f"{game_id}-totals-{book}",
+        "game_id": game_id,
+        "market": "totals",
+        "line": line,
+        "book": book,
+        "updated_at": updated_at
+    }).execute()
+
+def upsert_result(game_id, line, projection, p_over, p_under, conf, value_score, reasons):
+    # use a stable ID for the latest totals result per game (overwrite on updates)
+    rid = f"{game_id}-totals-latest"
+    sb.table("results").upsert({
+        "id": rid,
+        "game_id": game_id,
+        "market": "totals",
+        "line": line,
+        "projection": projection,
+        "prob_over": p_over,
+        "prob_under": p_under,
+        "confidence": conf,
+        "value_score": value_score,
+        "reasons": reasons
+    }).execute()
+
+def main():
+    events = fetch_events()
+    for ev in events:
+        upsert_game(ev)
+
+        odds = fetch_odds(ev["id"])
+        picked = pick_total_line(odds)
+        if not picked:
+            continue
+
+        line, book, last_update = picked
+        upsert_line(ev["id"], line, book, last_update)
+
+        # MVP projection baseline = line (replace with stats model next)
+        projection = float(line)
+
+        p_over, p_under = compute_probabilities(projection, line)
+        edge = projection - line
+        conf = confidence(abs(edge))
+
+        # value_score for MVP is 0. Later: modelProb - impliedProb from odds outcome.
+        value_score = abs(edge)
+
+        reasons = reasons_text(edge, p_over, "MVP baseline running. Next: pace/defense/form adjustments.")
+
+        upsert_result(ev["id"], line, projection, p_over, p_under, conf, value_score, reasons)
+
+if __name__ == "__main__":
+    main()
+name: Update NBA Picks
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: python update.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
